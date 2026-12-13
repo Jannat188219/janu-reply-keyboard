@@ -317,8 +317,10 @@ class OverlayController(private val service: ReplyAccessibilityService) {
             return
         }
         val tweet = service.currentTweet()
-        if (tweet.isBlank()) {
-            setStatus("Could not find the post to reply to. Open the reply box from the post and try again.")
+        if (!PostText.isUsablePost(tweet)) {
+            // Never ask the AI (and never insert anything) when we could not read the post.
+            setStatus(PostText.UNREADABLE_MSG)
+            if (expanded) tweetView.text = "Post: (not found yet)"
             return
         }
         val keyword = keywordEdit.text.toString().trim()
@@ -341,6 +343,11 @@ class OverlayController(private val service: ReplyAccessibilityService) {
                     val now = service.readPost()
                     if (now != null && !TweetContext.same(now, tweet)) {
                         setStatus("The post changed. Tap Generate again for this post.")
+                        return@post
+                    }
+                    if (PostText.looksLikeRefusal(reply)) {
+                        // The AI said something like "post missing, please provide the tweet". Do not insert it.
+                        setStatus(PostText.BAD_ANSWER_MSG)
                         return@post
                     }
                     lastReply = reply

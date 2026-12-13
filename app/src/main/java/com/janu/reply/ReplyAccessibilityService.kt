@@ -48,6 +48,9 @@ class ReplyAccessibilityService : AccessibilityService() {
         )
         private val STAMP = Regex("^\\d{1,2}:\\d{2}.*·.*")
         private val SESSION_CHANGE_GUARD_MS = 600L
+        private const val MAX_NODES = 450
+        private const val MAX_DEPTH = 40
+        private val TEXT_IDS = listOf("tweet_text", "content_text", "tweettext")
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -57,10 +60,15 @@ class ReplyAccessibilityService : AccessibilityService() {
     /** The post the open reply box belongs to; used to notice when you move to another post. */
     private var sessionPost: String? = null
     private var hideScheduledAt = 0L
+
+    /** Extracted post text, kept until the post may have changed, so Regenerate does not scan again. */
+    private var cachedPost: String? = null
+    private var lastPostCheck = 0L
     private val evaluateRunnable = Runnable { evaluate() }
     private val hideRunnable = Runnable {
         composerOpen = false
         sessionPost = null
+        cachedPost = null
         overlay?.hide()
         // The reply box is gone: forget the old post and its reply, and ignore any request still running.
         overlay?.newSession()
@@ -86,12 +94,19 @@ class ReplyAccessibilityService : AccessibilityService() {
         val e = event ?: return
         val pkg = e.packageName?.toString()
         if (pkg == packageName) return
+        if (pkg == X_PACKAGE && e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            // A new screen (another post, back, etc.) may be showing: read the post again next time.
+            cachedPost = null
+        }
         if (pkg == X_PACKAGE && e.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             try {
                 captureFromClick(e)
             } catch (_: Exception) {
             }
         }
+        // Debounce: many events arrive per second while scrolling or typing. Only schedule soon
+        // after the last check, and never scan the post text here.
+        // Coalesce bursts of events into one check; post text is never scanned here.
         main.removeCallbacks(evaluateRunnable)
         main.postDelayed(evaluateRunnable, 250)
     }
@@ -126,21 +141,28 @@ class ReplyAccessibilityService : AccessibilityService() {
             return
         }
         main.removeCallbacks(hideRunnable)
-        val post = readPost()
         if (!composerOpen) {
             composerOpen = true
-            sessionPost = post
+            sessionPost = null
+            cachedPost = null
+            lastPostCheck = 0L
             ov.newSession()
-        } else if (post != null) {
-            val before = sessionPost
-            if (before == null) {
-                sessionPost = post
-            } else if (!TweetContext.same(before, post)) {
-                // X reuses the same reply box when you open another post, so start fresh:
-                // forget the old post's reply and drop any request still running for it.
-                sessionPost = post
-                TweetContext.invalidate()
-                ov.newSession()
+        } else {
+            // Cheap post-change check: at most once every 1.5 s, and only when the cached text
+            // was thrown away (screen change, Reply tap). Typing and scrolling do not trigger it.
+            val now = System.currentTimeMillis()
+            if (cachedPost == null && now - lastPostCheck > 1500) {
+                lastPostCheck = now
+                val post = readPost()
+                if (post != null) {
+                    val before = sessionPost
+                    if (before != null && !TweetContext.same(before, post)) {
+                        // Another post is on screen now: forget the old reply and drop old requests.
+                        TweetContext.invalidate()
+                        ov.newSession()
+                    }
+                    sessionPost = post
+                }
             }
         }
         ov.show()
@@ -212,103 +234,148 @@ class ReplyAccessibilityService : AccessibilityService() {
             ?: candidates.first()
     }
 
-    private fun isUiLabel(s: String): Boolean {
-        if (s.length < 4) return true
-        val l = s.lowercase()
-        if (l in UI_LABELS) return true
-        if (l.startsWith("replying to") || l.startsWith("everyone can") || l.startsWith("only people")) return true
-        if (HANDLE.matches(s) || TIME.matches(s) || COUNT.matches(s) || STATS.matches(s) || STAMP.matches(s)) return true
-        return false
-    }
+    // ---------------------------------------------------------------- post extraction
 
-    private fun nodeLabel(n: AccessibilityNodeInfo): Pair<String, Boolean>? {
-        val t = n.text?.toString()?.trim().orEmpty()
-        if (t.isNotEmpty() && !isUiLabel(t)) return t to true
-        val d = n.contentDescription?.toString()?.trim().orEmpty()
-        if (d.isNotEmpty() && !isUiLabel(d)) return d to false
-        return null
-    }
-
-    /** Longest real text inside a subtree; plain text nodes win over content descriptions. */
-    private fun longestText(root: AccessibilityNodeInfo, limit: Int = 300): String? {
-        var bestText: String? = null
-        var bestDesc: String? = null
-        walk(root, limit) { n ->
-            if (n.isEditable) return@walk
-            val (s, isText) = nodeLabel(n) ?: return@walk
-            if (isText) {
-                if (s.length > (bestText?.length ?: 0)) bestText = s
-            } else {
-                if (s.length > (bestDesc?.length ?: 0)) bestDesc = s
-            }
-        }
-        val t = bestText
-        return if (t != null && t.length >= 20) t else (bestDesc ?: t)
-    }
+    private class Snap(
+        val node: AccessibilityNodeInfo,
+        val text: String,
+        val desc: String,
+        val id: String,
+        val image: Boolean,
+        val top: Int,
+        val bottom: Int,
+        val depth: Int
+    )
 
     /**
-     * Reads the post that sits above the open reply box, live from the screen. Returns null when
-     * there is no reply box or no post text can be found. Never uses saved state.
-     *
-     * Like the extension's getReplyTargetTweet() it wants the post text only (no author, stats or
-     * time). Plain text nodes are preferred over content descriptions, because a description often
-     * holds the whole post summary ("name, handle, time, text, 3 replies ...").
+     * Walks the X window once (breadth first, capped at [MAX_NODES] nodes and [MAX_DEPTH] levels)
+     * and copies out only the small bits of text we need.
      */
-    fun readPost(): String? {
-        val root = findXRoot() ?: return null
-        val edit = findReplyEditable(root) ?: return null
-        return postAbove(root, edit, aboveOnly = true)
-    }
-
-    private fun postAbove(root: AccessibilityNodeInfo, edit: AccessibilityNodeInfo, aboveOnly: Boolean): String? {
-        val eb = Rect()
-        edit.getBoundsInScreen(eb)
-        var byId: String? = null
-        var byIdBottom = Int.MIN_VALUE
-        var bestText: String? = null
-        var bestDesc: String? = null
-        walk(root, 900) { n ->
-            if (n.isEditable) return@walk
-            val (s, isText) = nodeLabel(n) ?: return@walk
-            val b = Rect()
-            n.getBoundsInScreen(b)
-            if (aboveOnly && b.top >= eb.top) return@walk
-            val id = n.viewIdResourceName?.lowercase().orEmpty()
-            if (isText && id.contains("content_text") && s.length >= 4 && b.bottom > byIdBottom) {
-                byId = s
-                byIdBottom = b.bottom
-            }
-            if (isText) {
-                if (s.length > (bestText?.length ?: 0)) bestText = s
+    private fun snapshot(root: AccessibilityNodeInfo): List<Snap> {
+        val out = ArrayList<Snap>(128)
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.add(root to 0)
+        var n = 0
+        val r = Rect()
+        editTops.clear()
+        while (queue.isNotEmpty() && n < MAX_NODES) {
+            val (node, depth) = queue.removeFirst()
+            n++
+            if (node.isEditable) {
+                node.getBoundsInScreen(r)
+                editTops.add(r.top)
             } else {
-                if (s.length > (bestDesc?.length ?: 0)) bestDesc = s
+                val id = node.viewIdResourceName?.lowercase().orEmpty()
+                val cls = node.className?.toString().orEmpty()
+                val image = cls.endsWith("ImageView") || cls.endsWith("ImageButton")
+                val text = if (image) "" else node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty() || desc.isNotEmpty() || id.isNotEmpty()) {
+                    node.getBoundsInScreen(r)
+                    out.add(Snap(node, text, desc, id, image, r.top, r.bottom, depth))
+                }
+            }
+            if (depth < MAX_DEPTH) {
+                for (i in 0 until node.childCount) {
+                    node.getChild(i)?.let { queue.add(it to depth + 1) }
+                }
             }
         }
-        val i = byId
-        if (i != null) return i
-        val t = bestText
-        if (t != null && t.length >= 15) return t
-        val d = bestDesc
-        return if (d != null && d.length >= 15) d else (t ?: d)
+        return out
     }
+
+    private val editTops = ArrayList<Int>()
+
+    private fun isTextId(id: String) = TEXT_IDS.any { id.contains(it) }
 
     /**
-     * The post to reply to, read fresh every time it is asked for (never cached). Order: the post
-     * above the reply box, then the post next to the Reply button you tapped (only if that tap was
-     * recent), then the broadest visible text.
+     * Reads the post being replied to from one snapshot of the window. Strategies, in order,
+     * stopping at the first one that gives good text:
+     *  1. the post text view (id like tweet text / content text), topmost on screen = the focused post
+     *  2. the topmost plain text that looks like a post (never image descriptions)
+     *  3. the post's own summary description, with author, time and metrics removed
+     *  4. the post captured when a Reply button was tapped (short-lived)
+     *  5. media alt text, only for posts that have no text at all
+     * Returns "" when nothing usable is found.
      */
-    fun currentTweet(): String {
-        val root = findXRoot()
-        val edit = root?.let { findReplyEditable(it) }
-        if (root != null && edit != null) {
-            val above = postAbove(root, edit, aboveOnly = true)
-            if (above != null && above.length >= 15) return above
-            TweetContext.recent()?.let { return it }
-            val any = postAbove(root, edit, aboveOnly = false)
-            if (any != null && any.length >= 15) return any
-            return above ?: any ?: ""
+    private fun extractPost(root: AccessibilityNodeInfo): String {
+        val snaps = snapshot(root)
+        // Lowest editable on screen is the reply box (it is docked at the bottom or under the post).
+        val editTop = editTops.maxOrNull() ?: Int.MAX_VALUE
+
+        // 1. text view id
+        val byId = snaps
+            .filter { !it.image && isTextId(it.id) && PostText.isUsablePost(it.text.ifEmpty { it.desc }) }
+            .minByOrNull { it.top }
+        if (byId != null) return byId.text.ifEmpty { byId.desc }
+
+        // 2. plain text. The focused post is the topmost one on a detail page and sits above the
+        // reply box in the composer.
+        val plain = snaps.filter {
+            !it.image && it.text.length >= 2 && !PostText.isUiLabel(it.text) &&
+                !PostText.isGenericMedia(it.text) && PostText.isUsablePost(it.text)
         }
-        return TweetContext.recent() ?: ""
+        val above = plain.filter { it.top < editTop }
+        val pool = if (above.isNotEmpty()) above else plain
+        val sorted = pool.sortedWith(compareBy<Snap> { it.top }.thenByDescending { it.text.length })
+        val first = sorted.firstOrNull()
+        if (first != null) {
+            val next = sorted.getOrNull(1)
+            // Skip a leading display name: a short line with no spaces right above a longer line.
+            val looksLikeName = first.text.length <= 30 && first.text.trim().split(Regex("\\s+")).size <= 3 &&
+                !first.text.any { it in ".!?,:;" } &&
+                next != null && next.top - first.bottom < 200 && next.text.length > first.text.length
+            val pick = if (looksLikeName && next != null) next else first
+            if (pick.text.length >= 3 || sorted.size == 1) return pick.text
+        }
+
+        // 3. summary description of the post
+        val summaries = snaps.filter { !it.image && it.desc.length >= 10 }.sortedBy { it.top }
+        for (s in summaries) {
+            val stripped = PostText.stripSummary(s.desc)
+            if (PostText.isUsablePost(stripped) && stripped.length >= 3) return stripped
+        }
+
+        // 4. post captured from the Reply tap
+        TweetContext.recent()?.let { if (PostText.isUsablePost(it)) return it }
+
+        // 5. media-only post: use a real image description
+        snaps.filter { it.image && PostText.isUsableAlt(it.desc) }
+            .minByOrNull { it.top }
+            ?.let { return it.desc }
+        return ""
+    }
+
+    /** The post on screen, from the cache when it is still valid, otherwise one fresh scan. */
+    private fun postNow(): String {
+        cachedPost?.let { return it }
+        val root = findXRoot() ?: return ""
+        val t = try {
+            extractPost(root)
+        } catch (_: Exception) {
+            ""
+        }
+        if (t.isNotBlank()) cachedPost = t
+        return t
+    }
+
+    /** Live post text for change detection and checks. Null when nothing usable was read. */
+    fun readPost(): String? = postNow().ifBlank { null }
+
+    /** The post to reply to. Read fresh unless the cached text is still valid. */
+    fun currentTweet(): String = postNow()
+
+    /** Longest usable plain text inside a small subtree (the row of a tapped Reply button). */
+    private fun longestText(root: AccessibilityNodeInfo): String? {
+        var best: String? = null
+        walk(root, 200) { n ->
+            if (n.isEditable) return@walk
+            val t = n.text?.toString()?.trim().orEmpty()
+            if (t.isNotEmpty() && PostText.isUsablePost(t) && !PostText.isGenericMedia(t) &&
+                t.length > (best?.length ?: 0)
+            ) best = t
+        }
+        return best
     }
 
     private fun captureFromClick(e: AccessibilityEvent) {
@@ -325,6 +392,7 @@ class ReplyAccessibilityService : AccessibilityService() {
                 // A new Reply tap means a new target post: drop the old post and its reply.
                 TweetContext.invalidate()
                 TweetContext.set(best)
+                cachedPost = null
                 main.post {
                     composerOpen = false
                     sessionPost = null

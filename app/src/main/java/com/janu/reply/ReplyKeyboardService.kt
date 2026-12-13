@@ -166,8 +166,8 @@ class ReplyKeyboardService : InputMethodService() {
             return
         }
         val tweet = findTweet()
-        if (tweet.isBlank()) {
-            statusView.text = "Could not find the post. Turn on Janu Reply in Accessibility, or copy the post text first."
+        if (!PostText.isUsablePost(tweet)) {
+            statusView.text = PostText.UNREADABLE_MSG
             return
         }
         val prompt = Prompts.build(tweet, tone, settings.toneOfVoice, settings.lastKeyword)
@@ -188,6 +188,10 @@ class ReplyKeyboardService : InputMethodService() {
                     }
                     if (now != null && !TweetContext.same(now, tweet)) {
                         statusView.text = "The post changed. Tap Generate again for this post."
+                        return@post
+                    }
+                    if (PostText.looksLikeRefusal(reply)) {
+                        statusView.text = PostText.BAD_ANSWER_MSG
                         return@post
                     }
                     lastReply = reply
