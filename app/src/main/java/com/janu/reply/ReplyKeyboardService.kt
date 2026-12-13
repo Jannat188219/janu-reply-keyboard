@@ -32,6 +32,10 @@ class ReplyKeyboardService : InputMethodService() {
     private var tone = Prompts.TONES[0]
     private var busy = false
     private var lastReply: String? = null
+    private var lastReplyTweet: String? = null
+
+    /** Bumped when the text field changes or a new request starts; older answers are ignored. */
+    private var requestId = 0
 
     private fun dp(v: Int) = Ui.dp(this, v)
 
@@ -108,7 +112,9 @@ class ReplyKeyboardService : InputMethodService() {
         }
         genBtn.setOnClickListener { generate() }
         insertBtn.setOnClickListener {
-            val r = lastReply ?: TweetContext.lastReply
+            // Only reuse an old reply if it was written for the post that is on screen now.
+            val tweet = findTweet()
+            val r = if (TweetContext.same(lastReplyTweet, tweet)) lastReply else TweetContext.replyFor(tweet)
             if (r == null) generate() else insert(r)
         }
         delBtn.setOnClickListener { sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL) }
@@ -121,7 +127,13 @@ class ReplyKeyboardService : InputMethodService() {
         super.onStartInputView(info, restarting)
         if (!restarting) {
             lastReply = null
-            if (::genBtn.isInitialized) genBtn.text = "Generate"
+            lastReplyTweet = null
+            requestId++
+            busy = false
+            if (::genBtn.isInitialized) {
+                genBtn.alpha = 1f
+                genBtn.text = "Generate"
+            }
         }
     }
 
@@ -159,6 +171,7 @@ class ReplyKeyboardService : InputMethodService() {
             return
         }
         val prompt = Prompts.build(tweet, tone, settings.toneOfVoice, settings.lastKeyword)
+        val myId = ++requestId
         busy = true
         genBtn.text = "Thinking..."
         genBtn.alpha = 0.6f
@@ -166,17 +179,31 @@ class ReplyKeyboardService : InputMethodService() {
             try {
                 val reply = AiClient.generate(prompt, settings)
                 main.post {
+                    // Ignore the answer if the field or the post changed while we waited.
+                    if (myId != requestId) return@post
+                    val now = try {
+                        ReplyAccessibilityService.instance?.readPost()
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (now != null && !TweetContext.same(now, tweet)) {
+                        statusView.text = "The post changed. Tap Generate again for this post."
+                        return@post
+                    }
                     lastReply = reply
-                    TweetContext.lastReply = reply
+                    lastReplyTweet = tweet
+                    TweetContext.rememberReply(reply, tweet)
                     insert(reply)
                 }
             } catch (e: Exception) {
-                main.post { statusView.text = AiClient.friendlyError(e) }
+                main.post { if (myId == requestId) statusView.text = AiClient.friendlyError(e) }
             } finally {
                 main.post {
-                    busy = false
-                    genBtn.alpha = 1f
-                    genBtn.text = if (lastReply != null) "Regenerate" else "Generate"
+                    if (myId == requestId) {
+                        busy = false
+                        genBtn.alpha = 1f
+                        genBtn.text = if (lastReply != null) "Regenerate" else "Generate"
+                    }
                 }
             }
         }.start()

@@ -43,15 +43,28 @@ class ReplyAccessibilityService : AccessibilityService() {
         private val HANDLE = Regex("^@\\w{1,30}$")
         private val TIME = Regex("^\\d{1,2}[smhd]$")
         private val COUNT = Regex("^[\\d.,]+[KkMm]?$")
+        private val STATS = Regex(
+            "(?i)^[\\d.,]+[KkMm]?\\s+(views?|likes?|reposts?|retweets?|quotes?|bookmarks?|repl(y|ies))\\b.*"
+        )
+        private val STAMP = Regex("^\\d{1,2}:\\d{2}.*·.*")
+        private val SESSION_CHANGE_GUARD_MS = 600L
     }
 
     private val main = Handler(Looper.getMainLooper())
     private var overlay: OverlayController? = null
     private var composerOpen = false
+
+    /** The post the open reply box belongs to; used to notice when you move to another post. */
+    private var sessionPost: String? = null
+    private var hideScheduledAt = 0L
     private val evaluateRunnable = Runnable { evaluate() }
     private val hideRunnable = Runnable {
         composerOpen = false
+        sessionPost = null
         overlay?.hide()
+        // The reply box is gone: forget the old post and its reply, and ignore any request still running.
+        overlay?.newSession()
+        TweetContext.invalidate(before = hideScheduledAt)
     }
 
     override fun onServiceConnected() {
@@ -93,6 +106,7 @@ class ReplyAccessibilityService : AccessibilityService() {
         if (!AppSettings(this).floatingBar) {
             main.removeCallbacks(hideRunnable)
             composerOpen = false
+            sessionPost = null
             ov.hide()
             return
         }
@@ -104,16 +118,30 @@ class ReplyAccessibilityService : AccessibilityService() {
         if (edit == null) {
             if (composerOpen) {
                 main.removeCallbacks(hideRunnable)
-                main.postDelayed(hideRunnable, 600)
+                hideScheduledAt = System.currentTimeMillis()
+                main.postDelayed(hideRunnable, SESSION_CHANGE_GUARD_MS)
             } else {
                 ov.hide()
             }
             return
         }
         main.removeCallbacks(hideRunnable)
+        val post = readPost()
         if (!composerOpen) {
             composerOpen = true
+            sessionPost = post
             ov.newSession()
+        } else if (post != null) {
+            val before = sessionPost
+            if (before == null) {
+                sessionPost = post
+            } else if (!TweetContext.same(before, post)) {
+                // X reuses the same reply box when you open another post, so start fresh:
+                // forget the old post's reply and drop any request still running for it.
+                sessionPost = post
+                TweetContext.invalidate()
+                ov.newSession()
+            }
         }
         ov.show()
     }
@@ -189,7 +217,7 @@ class ReplyAccessibilityService : AccessibilityService() {
         val l = s.lowercase()
         if (l in UI_LABELS) return true
         if (l.startsWith("replying to") || l.startsWith("everyone can") || l.startsWith("only people")) return true
-        if (HANDLE.matches(s) || TIME.matches(s) || COUNT.matches(s)) return true
+        if (HANDLE.matches(s) || TIME.matches(s) || COUNT.matches(s) || STATS.matches(s) || STAMP.matches(s)) return true
         return false
     }
 
@@ -219,30 +247,64 @@ class ReplyAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Reads the post being replied to. Like the extension's getReplyTargetTweet() it wants the
-     * post text only: first the text shown above the reply box in the composer, then the post
-     * that sat next to the Reply button you tapped, then the broadest visible text.
+     * Reads the post that sits above the open reply box, live from the screen. Returns null when
+     * there is no reply box or no post text can be found. Never uses saved state.
+     *
+     * Like the extension's getReplyTargetTweet() it wants the post text only (no author, stats or
+     * time). Plain text nodes are preferred over content descriptions, because a description often
+     * holds the whole post summary ("name, handle, time, text, 3 replies ...").
+     */
+    fun readPost(): String? {
+        val root = findXRoot() ?: return null
+        val edit = findReplyEditable(root) ?: return null
+        return postAbove(root, edit, aboveOnly = true)
+    }
+
+    private fun postAbove(root: AccessibilityNodeInfo, edit: AccessibilityNodeInfo, aboveOnly: Boolean): String? {
+        val eb = Rect()
+        edit.getBoundsInScreen(eb)
+        var byId: String? = null
+        var byIdBottom = Int.MIN_VALUE
+        var bestText: String? = null
+        var bestDesc: String? = null
+        walk(root, 900) { n ->
+            if (n.isEditable) return@walk
+            val (s, isText) = nodeLabel(n) ?: return@walk
+            val b = Rect()
+            n.getBoundsInScreen(b)
+            if (aboveOnly && b.top >= eb.top) return@walk
+            val id = n.viewIdResourceName?.lowercase().orEmpty()
+            if (isText && id.contains("content_text") && s.length >= 4 && b.bottom > byIdBottom) {
+                byId = s
+                byIdBottom = b.bottom
+            }
+            if (isText) {
+                if (s.length > (bestText?.length ?: 0)) bestText = s
+            } else {
+                if (s.length > (bestDesc?.length ?: 0)) bestDesc = s
+            }
+        }
+        val i = byId
+        if (i != null) return i
+        val t = bestText
+        if (t != null && t.length >= 15) return t
+        val d = bestDesc
+        return if (d != null && d.length >= 15) d else (t ?: d)
+    }
+
+    /**
+     * The post to reply to, read fresh every time it is asked for (never cached). Order: the post
+     * above the reply box, then the post next to the Reply button you tapped (only if that tap was
+     * recent), then the broadest visible text.
      */
     fun currentTweet(): String {
         val root = findXRoot()
         val edit = root?.let { findReplyEditable(it) }
         if (root != null && edit != null) {
-            val eb = Rect()
-            edit.getBoundsInScreen(eb)
-            var bestAbove: String? = null
-            var bestAny: String? = null
-            walk(root, 900) { n ->
-                if (n.isEditable) return@walk
-                val (s, _) = nodeLabel(n) ?: return@walk
-                val b = Rect()
-                n.getBoundsInScreen(b)
-                if (b.top < eb.top && s.length > (bestAbove?.length ?: 0)) bestAbove = s
-                if (s.length > (bestAny?.length ?: 0)) bestAny = s
-            }
-            val above = bestAbove
+            val above = postAbove(root, edit, aboveOnly = true)
             if (above != null && above.length >= 15) return above
             TweetContext.recent()?.let { return it }
-            val any = bestAny
+            val any = postAbove(root, edit, aboveOnly = false)
             if (any != null && any.length >= 15) return any
             return above ?: any ?: ""
         }
@@ -260,7 +322,14 @@ class ReplyAccessibilityService : AccessibilityService() {
         while (node != null && depth < 8) {
             val best = longestText(node)
             if (best != null && best.length >= 20) {
+                // A new Reply tap means a new target post: drop the old post and its reply.
+                TweetContext.invalidate()
                 TweetContext.set(best)
+                main.post {
+                    composerOpen = false
+                    sessionPost = null
+                    overlay?.newSession()
+                }
                 return
             }
             node = node.parent

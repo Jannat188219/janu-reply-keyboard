@@ -49,15 +49,26 @@ class OverlayController(private val service: ReplyAccessibilityService) {
     private var busy = false
     private var expanded = false
     private var lastReply: String? = null
+
+    /** The post [lastReply] was written for. */
+    private var lastReplyTweet: String? = null
+
+    /** Bumped whenever a new request starts or the post changes; answers for older ids are ignored. */
+    private var requestId = 0
     private var tone: String = settings.lastTone
 
     private fun dp(v: Int) = Ui.dp(ctx, v)
 
+    /** Starts fresh for a (possibly different) post: forgets the old reply and ignores any running request. */
     fun newSession() {
         dismissed = false
         lastReply = null
+        lastReplyTweet = null
+        requestId++
+        busy = false
         tone = settings.lastTone
         if (root != null) {
+            genBtn.alpha = 1f
             genBtn.text = "Generate"
             toneBtn.text = "$tone ▾"
             replyView.text = ""
@@ -220,7 +231,10 @@ class OverlayController(private val service: ReplyAccessibilityService) {
         genBtn.setOnClickListener { generate() }
         insertBtn.setOnClickListener {
             val reply = lastReply
-            if (reply == null) generate() else insert(reply)
+            // Only reuse the old reply if it still belongs to the post on screen.
+            val current = service.readPost()
+            val stillSame = reply != null && (current == null || TweetContext.same(lastReplyTweet, current))
+            if (reply == null || !stillSame) generate() else insert(reply)
         }
         moreBtn.setOnClickListener { toggleExpanded() }
         closeBtn.setOnClickListener {
@@ -313,6 +327,7 @@ class OverlayController(private val service: ReplyAccessibilityService) {
         setFocusable(false)
         if (expanded) tweetView.text = "Post: " + tweet
         val prompt = Prompts.build(tweet, tone, s.toneOfVoice, keyword)
+        val myId = ++requestId
         busy = true
         genBtn.text = "Thinking..."
         genBtn.alpha = 0.6f
@@ -321,19 +336,29 @@ class OverlayController(private val service: ReplyAccessibilityService) {
             try {
                 val reply = AiClient.generate(prompt, s)
                 main.post {
+                    // The user moved to another post (or closed the box) while we waited: drop this answer.
+                    if (myId != requestId) return@post
+                    val now = service.readPost()
+                    if (now != null && !TweetContext.same(now, tweet)) {
+                        setStatus("The post changed. Tap Generate again for this post.")
+                        return@post
+                    }
                     lastReply = reply
-                    TweetContext.lastReply = reply
+                    lastReplyTweet = tweet
+                    TweetContext.rememberReply(reply, tweet)
                     replyView.text = reply
                     replyView.visibility = View.VISIBLE
                     if (s.autoInsert) insert(reply) else setStatus("Ready. Tap Insert.")
                 }
             } catch (e: Exception) {
-                main.post { setStatus(AiClient.friendlyError(e)) }
+                main.post { if (myId == requestId) setStatus(AiClient.friendlyError(e)) }
             } finally {
                 main.post {
-                    busy = false
-                    genBtn.alpha = 1f
-                    genBtn.text = if (lastReply != null) "Regenerate" else "Generate"
+                    if (myId == requestId) {
+                        busy = false
+                        genBtn.alpha = 1f
+                        genBtn.text = if (lastReply != null) "Regenerate" else "Generate"
+                    }
                 }
             }
         }.start()
