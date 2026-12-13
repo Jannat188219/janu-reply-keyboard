@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Janu Reply</string>
+    <string name="ime_name">Janu Reply Keyboard</string>
+    <string name="a11y_description">Janu Reply reads the post you are replying to in the X app and shows a small Generate / Regenerate / Insert bar. When you tap Generate, only that post text is sent to the AI provider you chose, using your own API key. Nothing else is collected or stored.</string>
+</resources>
