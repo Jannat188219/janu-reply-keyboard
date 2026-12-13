@@ -121,8 +121,8 @@ object AiClient {
         val c = URL(url).openConnection() as HttpURLConnection
         try {
             c.requestMethod = "POST"
-            c.connectTimeout = 20000
-            c.readTimeout = 60000
+            c.connectTimeout = 10000
+            c.readTimeout = 30000
             c.doOutput = true
             headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
             c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
@@ -131,7 +131,9 @@ object AiClient {
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
             return code to text
         } finally {
-            c.disconnect()
+            // Close the streams but keep the connection pooled so the next request can reuse it.
+            try { c.inputStream?.close() } catch (_: Exception) {}
+            try { c.errorStream?.close() } catch (_: Exception) {}
         }
     }
 

@@ -58,21 +58,30 @@ class AppSettings(context: Context) {
         set(v) = p.edit().putInt("barY", v).apply()
 }
 
-/** The last post seen next to a tapped Reply button, used if the composer itself does not show it. */
+/**
+ * Remembers the last generated reply and the post it was written for, so a reply is never reused
+ * for another post. No post text is kept from taps or screens; the post is always read fresh.
+ */
 object TweetContext {
-    @Volatile private var text: String? = null
-    @Volatile private var time: Long = 0
-
-    /** Last generated reply, shared between the floating bar and the keyboard. */
     @Volatile var lastReply: String? = null
+        private set
 
-    fun set(value: String) {
-        text = value
-        time = System.currentTimeMillis()
+    @Volatile var lastReplyTweet: String? = null
+        private set
+
+    fun invalidate() {
+        lastReply = null
+        lastReplyTweet = null
     }
 
-    fun recent(maxAgeMs: Long = 15 * 60 * 1000L): String? {
-        val t = text ?: return null
-        return if (System.currentTimeMillis() - time <= maxAgeMs) t else null
+    fun rememberReply(reply: String, tweet: String) {
+        lastReply = reply
+        lastReplyTweet = tweet
+    }
+
+    /** True when both texts are the same (ignores case and spacing). */
+    fun same(a: String?, b: String?): Boolean {
+        if (a == null || b == null) return false
+        return PostText.norm(a) == PostText.norm(b)
     }
 }

@@ -49,15 +49,30 @@ class OverlayController(private val service: ReplyAccessibilityService) {
     private var busy = false
     private var expanded = false
     private var lastReply: String? = null
+
+    /** The post [lastReply] was written for. */
+    private var lastReplyTweet: PostRead? = null
+
+    /** The post of the request that is running right now (null when none). */
+    private var inflightPost: PostRead? = null
+
+    /** Bumped whenever a new request starts or the post changes; answers for older ids are ignored. */
+    private var requestId = 0
     private var tone: String = settings.lastTone
 
     private fun dp(v: Int) = Ui.dp(ctx, v)
 
+    /** Starts fresh for a (possibly different) post: forgets the old reply and ignores any running request. */
     fun newSession() {
         dismissed = false
         lastReply = null
+        lastReplyTweet = null
+        inflightPost = null
+        requestId++
+        busy = false
         tone = settings.lastTone
         if (root != null) {
+            genBtn.alpha = 1f
             genBtn.text = "Generate"
             toneBtn.text = "$tone ▾"
             replyView.text = ""
@@ -220,7 +235,10 @@ class OverlayController(private val service: ReplyAccessibilityService) {
         genBtn.setOnClickListener { generate() }
         insertBtn.setOnClickListener {
             val reply = lastReply
-            if (reply == null) generate() else insert(reply)
+            // Only reuse the old reply if it still belongs to the post on screen.
+            val current = service.readPostInfo()
+            val stillSame = reply != null && current != null && current.sameAs(lastReplyTweet)
+            if (reply == null || !stillSame) generate() else insert(reply)
         }
         moreBtn.setOnClickListener { toggleExpanded() }
         closeBtn.setOnClickListener {
@@ -272,10 +290,13 @@ class OverlayController(private val service: ReplyAccessibilityService) {
         else setFocusable(false)
     }
 
+    /** Debug aid: shows the post as it is on screen right now (read fresh). */
     private fun previewTweet(): String {
-        val t = service.currentTweet()
-        return if (t.isBlank()) "Post: (not found yet)" else "Post: " + t
+        val t = service.readPostInfo()
+        return if (t == null) "Post: (not found yet)" else "Post" + handleTag(t) + ": " + t.text
     }
+
+    private fun handleTag(p: PostRead) = if (p.handle.isEmpty()) "" else " (" + p.handle + ")"
 
     private fun setFocusable(focusable: Boolean) {
         if (root == null) return
@@ -296,24 +317,33 @@ class OverlayController(private val service: ReplyAccessibilityService) {
     // ---------------------------------------------------------------- actions
 
     private fun generate() {
-        if (busy) return
         val s = AppSettings(ctx)
         if (s.apiKey.isBlank()) {
             setStatus("Please set your API key in the Janu Reply app first.")
             return
         }
-        val tweet = service.currentTweet()
-        if (tweet.isBlank()) {
-            setStatus("Could not find the post to reply to. Open the reply box from the post and try again.")
+        // Always read the post fresh, right now. Nothing from an earlier screen is reused.
+        val post = service.readPostInfo()
+        if (post == null || !PostText.isUsablePost(post.text)) {
+            // Never ask the AI (and never insert anything) when we could not read the post.
+            setStatus(PostText.UNREADABLE_MSG)
+            if (expanded) tweetView.text = "Post: (not found yet)"
             return
         }
+        // A request for this same post is already running: wait for it. A request for another
+        // post is simply replaced by this one.
+        if (busy && post.sameAs(inflightPost)) return
+        val tweet = post.text
         val keyword = keywordEdit.text.toString().trim()
         s.lastTone = tone
         s.lastKeyword = keyword
         setFocusable(false)
-        if (expanded) tweetView.text = "Post: " + tweet
+        // Debug aid: always show exactly the text that is sent to the AI.
+        tweetView.text = "Post sent" + handleTag(post) + ": " + tweet
         val prompt = Prompts.build(tweet, tone, s.toneOfVoice, keyword)
+        val myId = ++requestId
         busy = true
+        inflightPost = post
         genBtn.text = "Thinking..."
         genBtn.alpha = 0.6f
         setStatus("")
@@ -321,19 +351,35 @@ class OverlayController(private val service: ReplyAccessibilityService) {
             try {
                 val reply = AiClient.generate(prompt, s)
                 main.post {
+                    // The user moved to another post (or closed the box) while we waited: drop this answer.
+                    if (myId != requestId) return@post
+                    val now = service.readPostInfo()
+                    if (now == null || !now.sameAs(post)) {
+                        setStatus("Post changed, tap Generate again.")
+                        return@post
+                    }
+                    if (PostText.looksLikeRefusal(reply)) {
+                        // The AI said something like "post missing, please provide the tweet". Do not insert it.
+                        setStatus(PostText.BAD_ANSWER_MSG)
+                        return@post
+                    }
                     lastReply = reply
-                    TweetContext.lastReply = reply
+                    lastReplyTweet = post
+                    TweetContext.rememberReply(reply, tweet)
                     replyView.text = reply
                     replyView.visibility = View.VISIBLE
                     if (s.autoInsert) insert(reply) else setStatus("Ready. Tap Insert.")
                 }
             } catch (e: Exception) {
-                main.post { setStatus(AiClient.friendlyError(e)) }
+                main.post { if (myId == requestId) setStatus(AiClient.friendlyError(e)) }
             } finally {
                 main.post {
-                    busy = false
-                    genBtn.alpha = 1f
-                    genBtn.text = if (lastReply != null) "Regenerate" else "Generate"
+                    if (myId == requestId) {
+                        busy = false
+                        inflightPost = null
+                        genBtn.alpha = 1f
+                        genBtn.text = if (lastReply != null) "Regenerate" else "Generate"
+                    }
                 }
             }
         }.start()

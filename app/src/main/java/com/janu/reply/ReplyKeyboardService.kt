@@ -32,6 +32,11 @@ class ReplyKeyboardService : InputMethodService() {
     private var tone = Prompts.TONES[0]
     private var busy = false
     private var lastReply: String? = null
+    private var lastReplyTweet: PostRead? = null
+    private var inflightPost: PostRead? = null
+
+    /** Bumped when the text field changes or a new request starts; older answers are ignored. */
+    private var requestId = 0
 
     private fun dp(v: Int) = Ui.dp(this, v)
 
@@ -108,7 +113,9 @@ class ReplyKeyboardService : InputMethodService() {
         }
         genBtn.setOnClickListener { generate() }
         insertBtn.setOnClickListener {
-            val r = lastReply ?: TweetContext.lastReply
+            // Only reuse an old reply if it was written for the post that is on screen now.
+            val post = findPost()
+            val r = if (post != null && post.sameAs(lastReplyTweet)) lastReply else null
             if (r == null) generate() else insert(r)
         }
         delBtn.setOnClickListener { sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL) }
@@ -121,7 +128,14 @@ class ReplyKeyboardService : InputMethodService() {
         super.onStartInputView(info, restarting)
         if (!restarting) {
             lastReply = null
-            if (::genBtn.isInitialized) genBtn.text = "Generate"
+            lastReplyTweet = null
+            inflightPost = null
+            requestId++
+            busy = false
+            if (::genBtn.isInitialized) {
+                genBtn.alpha = 1f
+                genBtn.text = "Generate"
+            }
         }
     }
 
@@ -135,48 +149,66 @@ class ReplyKeyboardService : InputMethodService() {
         }
     }
 
-    private fun findTweet(): String {
-        val fromScreen = try {
-            ReplyAccessibilityService.instance?.currentTweet().orEmpty()
-        } catch (_: Exception) {
-            ""
-        }
-        if (fromScreen.isNotBlank()) return fromScreen
-        TweetContext.recent()?.let { return it }
+    /** The post on screen, read fresh. Only when Accessibility is off do we fall back to the clipboard. */
+    private fun findPost(): PostRead? {
+        val svc = ReplyAccessibilityService.instance
+        if (svc != null) return try { svc.readPostInfo() } catch (_: Exception) { null }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        return cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+        val text = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+        return if (text.isBlank() || TweetContext.same(text, lastReply)) null else PostRead(text, "")
     }
 
     private fun generate() {
-        if (busy) return
         if (settings.apiKey.isBlank()) {
             statusView.text = "Please set your API key in the Janu Reply app first."
             return
         }
-        val tweet = findTweet()
-        if (tweet.isBlank()) {
-            statusView.text = "Could not find the post. Turn on Janu Reply in Accessibility, or copy the post text first."
+        val post = findPost()
+        if (post == null || !PostText.isUsablePost(post.text)) {
+            statusView.text = PostText.UNREADABLE_MSG
             return
         }
+        if (busy && post.sameAs(inflightPost)) return
+        val tweet = post.text
         val prompt = Prompts.build(tweet, tone, settings.toneOfVoice, settings.lastKeyword)
+        val myId = ++requestId
         busy = true
+        inflightPost = post
         genBtn.text = "Thinking..."
         genBtn.alpha = 0.6f
+        statusView.text = "Post sent: " + tweet
         Thread {
             try {
                 val reply = AiClient.generate(prompt, settings)
                 main.post {
+                    // Ignore the answer if the field or the post changed while we waited.
+                    if (myId != requestId) return@post
+                    if (ReplyAccessibilityService.instance != null) {
+                        val now = findPost()
+                        if (now == null || !now.sameAs(post)) {
+                            statusView.text = "Post changed, tap Generate again."
+                            return@post
+                        }
+                    }
+                    if (PostText.looksLikeRefusal(reply)) {
+                        statusView.text = PostText.BAD_ANSWER_MSG
+                        return@post
+                    }
                     lastReply = reply
-                    TweetContext.lastReply = reply
+                    lastReplyTweet = post
+                    TweetContext.rememberReply(reply, tweet)
                     insert(reply)
                 }
             } catch (e: Exception) {
-                main.post { statusView.text = AiClient.friendlyError(e) }
+                main.post { if (myId == requestId) statusView.text = AiClient.friendlyError(e) }
             } finally {
                 main.post {
-                    busy = false
-                    genBtn.alpha = 1f
-                    genBtn.text = if (lastReply != null) "Regenerate" else "Generate"
+                    if (myId == requestId) {
+                        busy = false
+                        inflightPost = null
+                        genBtn.alpha = 1f
+                        genBtn.text = if (lastReply != null) "Regenerate" else "Generate"
+                    }
                 }
             }
         }.start()

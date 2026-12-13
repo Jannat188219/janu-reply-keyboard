@@ -43,15 +43,33 @@ class ReplyAccessibilityService : AccessibilityService() {
         private val HANDLE = Regex("^@\\w{1,30}$")
         private val TIME = Regex("^\\d{1,2}[smhd]$")
         private val COUNT = Regex("^[\\d.,]+[KkMm]?$")
+        private val STATS = Regex(
+            "(?i)^[\\d.,]+[KkMm]?\\s+(views?|likes?|reposts?|retweets?|quotes?|bookmarks?|repl(y|ies))\\b.*"
+        )
+        private val STAMP = Regex("^\\d{1,2}:\\d{2}.*·.*")
+        private val SESSION_CHANGE_GUARD_MS = 600L
+        private const val MAX_NODES = 600
+        private const val MAX_DEPTH = 40
+        private val TEXT_IDS = listOf("tweet_text", "content_text", "tweettext")
     }
 
     private val main = Handler(Looper.getMainLooper())
     private var overlay: OverlayController? = null
     private var composerOpen = false
+
+    /** The post the open reply box belongs to; used to notice when you move to another post. */
+    private var sessionPost: PostRead? = null
+    private var hideScheduledAt = 0L
+
+    private var lastPostCheck = 0L
     private val evaluateRunnable = Runnable { evaluate() }
     private val hideRunnable = Runnable {
         composerOpen = false
+        sessionPost = null
         overlay?.hide()
+        // The reply box is gone: forget the old post and its reply, and ignore any request still running.
+        overlay?.newSession()
+        TweetContext.invalidate()
     }
 
     override fun onServiceConnected() {
@@ -73,12 +91,19 @@ class ReplyAccessibilityService : AccessibilityService() {
         val e = event ?: return
         val pkg = e.packageName?.toString()
         if (pkg == packageName) return
+        if (pkg == X_PACKAGE && e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            // A new screen (another post, back, etc.) may be showing: check for a post change right away.
+            lastPostCheck = 0L
+            }
         if (pkg == X_PACKAGE && e.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             try {
                 captureFromClick(e)
             } catch (_: Exception) {
             }
         }
+        // Debounce: many events arrive per second while scrolling or typing. Only schedule soon
+        // after the last check, and never scan the post text here.
+        // Coalesce bursts of events into one check; post text is never scanned here.
         main.removeCallbacks(evaluateRunnable)
         main.postDelayed(evaluateRunnable, 250)
     }
@@ -93,6 +118,7 @@ class ReplyAccessibilityService : AccessibilityService() {
         if (!AppSettings(this).floatingBar) {
             main.removeCallbacks(hideRunnable)
             composerOpen = false
+            sessionPost = null
             ov.hide()
             return
         }
@@ -104,7 +130,8 @@ class ReplyAccessibilityService : AccessibilityService() {
         if (edit == null) {
             if (composerOpen) {
                 main.removeCallbacks(hideRunnable)
-                main.postDelayed(hideRunnable, 600)
+                hideScheduledAt = System.currentTimeMillis()
+                main.postDelayed(hideRunnable, SESSION_CHANGE_GUARD_MS)
             } else {
                 ov.hide()
             }
@@ -113,7 +140,26 @@ class ReplyAccessibilityService : AccessibilityService() {
         main.removeCallbacks(hideRunnable)
         if (!composerOpen) {
             composerOpen = true
+            sessionPost = null
+            lastPostCheck = 0L
             ov.newSession()
+        } else {
+            // Change detection only (the text used for generating is always read fresh on tap).
+            // Throttled to once a second so scrolling and typing stay cheap.
+            val now = System.currentTimeMillis()
+            if (now - lastPostCheck > 1000) {
+                lastPostCheck = now
+                val post = readPostInfo()
+                if (post != null) {
+                    val before = sessionPost
+                    if (before != null && !before.sameAs(post)) {
+                        // Another post is on screen now: forget the old reply and drop old requests.
+                        TweetContext.invalidate()
+                        ov.newSession()
+                    }
+                    sessionPost = post
+                }
+            }
         }
         ov.show()
     }
@@ -134,7 +180,10 @@ class ReplyAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Root of the X window, even when our own overlay or a keyboard is the active window. */
+    /**
+     * Root of X's current window, even when our own overlay or a keyboard is the active window.
+     * Only the active/focused X window is used, so a screen X keeps in the background is ignored.
+     */
     fun findXRoot(): AccessibilityNodeInfo? {
         val active = try {
             rootInActiveWindow
@@ -143,11 +192,15 @@ class ReplyAccessibilityService : AccessibilityService() {
         }
         if (active?.packageName?.toString() == X_PACKAGE) return active
         try {
+            var fallback: AccessibilityNodeInfo? = null
             for (w in windows) {
                 if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
                 val r = w.root ?: continue
-                if (r.packageName?.toString() == X_PACKAGE) return r
+                if (r.packageName?.toString() != X_PACKAGE) continue
+                if (w.isActive || w.isFocused) return r
+                if (fallback == null) fallback = r
             }
+            return fallback
         } catch (_: Exception) {
         }
         return null
@@ -184,87 +237,172 @@ class ReplyAccessibilityService : AccessibilityService() {
             ?: candidates.first()
     }
 
-    private fun isUiLabel(s: String): Boolean {
-        if (s.length < 4) return true
-        val l = s.lowercase()
-        if (l in UI_LABELS) return true
-        if (l.startsWith("replying to") || l.startsWith("everyone can") || l.startsWith("only people")) return true
-        if (HANDLE.matches(s) || TIME.matches(s) || COUNT.matches(s)) return true
-        return false
-    }
+    // ---------------------------------------------------------------- post extraction
 
-    private fun nodeLabel(n: AccessibilityNodeInfo): Pair<String, Boolean>? {
-        val t = n.text?.toString()?.trim().orEmpty()
-        if (t.isNotEmpty() && !isUiLabel(t)) return t to true
-        val d = n.contentDescription?.toString()?.trim().orEmpty()
-        if (d.isNotEmpty() && !isUiLabel(d)) return d to false
-        return null
-    }
+    private class Snap(
+        val text: String,
+        val desc: String,
+        val id: String,
+        val image: Boolean,
+        val order: Int,
+        val rect: Rect
+    )
 
-    /** Longest real text inside a subtree; plain text nodes win over content descriptions. */
-    private fun longestText(root: AccessibilityNodeInfo, limit: Int = 300): String? {
-        var bestText: String? = null
-        var bestDesc: String? = null
-        walk(root, limit) { n ->
-            if (n.isEditable) return@walk
-            val (s, isText) = nodeLabel(n) ?: return@walk
-            if (isText) {
-                if (s.length > (bestText?.length ?: 0)) bestText = s
+    /**
+     * Walks the X window once, in drawing order (depth first), capped at [MAX_NODES] nodes, and
+     * copies out only what is needed. Hidden nodes and nodes outside the window are skipped, so a
+     * screen that X keeps behind the current one cannot leak in. Returns the reply box top too.
+     */
+    private fun snapshot(root: AccessibilityNodeInfo, window: Rect, editTops: MutableList<Int>): List<Snap> {
+        val out = ArrayList<Snap>(128)
+        val stack = ArrayList<Pair<AccessibilityNodeInfo, Int>>()
+        stack.add(root to 0)
+        var n = 0
+        while (stack.isNotEmpty() && n < MAX_NODES) {
+            val (node, depth) = stack.removeAt(stack.size - 1)
+            n++
+            if (!node.isVisibleToUser) continue // hidden: skip the node and everything under it
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (r.isEmpty || !Rect.intersects(r, window)) continue
+            if (node.isEditable) {
+                editTops.add(r.top)
             } else {
-                if (s.length > (bestDesc?.length ?: 0)) bestDesc = s
+                val id = node.viewIdResourceName?.lowercase().orEmpty()
+                val cls = node.className?.toString().orEmpty()
+                val image = cls.endsWith("ImageView") || cls.endsWith("ImageButton")
+                val text = if (image) "" else node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty() || desc.isNotEmpty() || id.isNotEmpty()) {
+                    out.add(Snap(text, desc, id, image, n, r))
+                }
+            }
+            if (depth < MAX_DEPTH) {
+                // Push children in reverse so they are visited in order (later = drawn on top).
+                for (i in node.childCount - 1 downTo 0) {
+                    node.getChild(i)?.let { stack.add(it to depth + 1) }
+                }
             }
         }
-        val t = bestText
-        return if (t != null && t.length >= 20) t else (bestDesc ?: t)
+        return out
+    }
+
+    private fun isTextId(id: String) = TEXT_IDS.any { id.contains(it) }
+
+    /**
+     * If two candidate texts overlap on screen, the one drawn later is on top. This drops a
+     * previous screen that X keeps underneath the current one.
+     */
+    private fun topLayer(c: Snap, all: List<Snap>): Snap {
+        var best = c
+        for (o in all) {
+            if (o.order > best.order && Rect.intersects(o.rect, best.rect)) best = o
+        }
+        return best
     }
 
     /**
-     * Reads the post being replied to. Like the extension's getReplyTargetTweet() it wants the
-     * post text only: first the text shown above the reply box in the composer, then the post
-     * that sat next to the Reply button you tapped, then the broadest visible text.
+     * Reads the post being replied to, fresh from the screen, from the current window only.
+     * Strategies, stopping at the first one that gives good text:
+     *  1. the post text view (id like tweet text / content text)
+     *  2. the topmost plain text that looks like a post (never image descriptions)
+     *  3. the post's summary description with author, time and metrics removed
+     *  4. image alt text, only for media-only posts
+     * Only visible nodes inside the window are used, and the layer drawn on top wins.
+     * Nothing is remembered between calls. Returns null when nothing usable is found.
      */
-    fun currentTweet(): String {
-        val root = findXRoot()
-        val edit = root?.let { findReplyEditable(it) }
-        if (root != null && edit != null) {
-            val eb = Rect()
-            edit.getBoundsInScreen(eb)
-            var bestAbove: String? = null
-            var bestAny: String? = null
-            walk(root, 900) { n ->
-                if (n.isEditable) return@walk
-                val (s, _) = nodeLabel(n) ?: return@walk
-                val b = Rect()
-                n.getBoundsInScreen(b)
-                if (b.top < eb.top && s.length > (bestAbove?.length ?: 0)) bestAbove = s
-                if (s.length > (bestAny?.length ?: 0)) bestAny = s
-            }
-            val above = bestAbove
-            if (above != null && above.length >= 15) return above
-            TweetContext.recent()?.let { return it }
-            val any = bestAny
-            if (any != null && any.length >= 15) return any
-            return above ?: any ?: ""
+    private fun extractPost(root: AccessibilityNodeInfo): PostRead? {
+        val window = Rect()
+        root.getBoundsInScreen(window)
+        val editTops = ArrayList<Int>()
+        val snaps = snapshot(root, window, editTops)
+        // The lowest editable is the reply box (docked at the bottom, or under the post).
+        val editTop = editTops.maxOrNull() ?: Int.MAX_VALUE
+        val handleSnaps = snaps.filter { !it.image && it.text.startsWith("@") && PostText.isHandleLine(it.text) }
+
+        fun make(s: Snap, text: String): PostRead {
+            // Author handle: the closest handle line above (or level with) the post text.
+            val h = handleSnaps
+                .filter { it.rect.top <= s.rect.top && s.rect.top - it.rect.bottom < 400 }
+                .maxByOrNull { it.rect.bottom }
+            return PostRead(text, PostText.handleOf(h?.text.orEmpty()))
         }
-        return TweetContext.recent() ?: ""
+
+        // 1. text view id
+        val byIds = snaps.filter {
+            !it.image && isTextId(it.id) && it.rect.top < editTop && PostText.isUsablePost(it.text.ifEmpty { it.desc })
+        }
+        if (byIds.isNotEmpty()) {
+            val first = topLayer(byIds.minByOrNull { it.rect.top }!!, byIds)
+            return make(first, first.text.ifEmpty { first.desc })
+        }
+
+        // 2. plain text
+        val plain = snaps.filter {
+            !it.image && PostText.isUsablePost(it.text) && !PostText.isHandleLine(it.text)
+        }
+        val above = plain.filter { it.rect.top < editTop }
+        val pool = if (above.isNotEmpty()) above else plain
+        val sorted = pool.sortedWith(compareBy<Snap> { it.rect.top }.thenByDescending { it.text.length })
+        val first0 = sorted.firstOrNull()
+        if (first0 != null) {
+            val first = topLayer(first0, pool)
+            val rest = sorted.filter { it !== first }
+            val next = rest.firstOrNull()
+            // Skip a leading display name: a short line with no sentence marks right above a longer line.
+            val looksLikeName = first.text.length <= 30 && first.text.trim().split(Regex("\\s+")).size <= 3 &&
+                !first.text.any { it in ".!?,:;" } &&
+                next != null && next.rect.top - first.rect.bottom < 200 && next.text.length > first.text.length
+            val pick = if (looksLikeName && next != null) topLayer(next, pool) else first
+            return make(pick, pick.text)
+        }
+
+        // 3. summary description of the post
+        val summaries = snaps.filter { !it.image && it.desc.length >= 10 && it.rect.top < editTop }
+            .sortedBy { it.rect.top }
+        for (s0 in summaries) {
+            val s = topLayer(s0, summaries)
+            val stripped = PostText.stripSummary(s.desc)
+            if (PostText.isUsablePost(stripped) && stripped.length >= 3) return make(s, stripped)
+        }
+
+        // 4. media-only post: use a real image description
+        val alts = snaps.filter { it.image && PostText.isUsableAlt(it.desc) && it.rect.top < editTop }
+        val alt = alts.minByOrNull { it.rect.top }
+        if (alt != null) return make(alt, alt.desc)
+        return null
     }
 
+    /**
+     * The post on screen right now, read fresh on every call (nothing is cached), from X's
+     * current window only.
+     */
+    fun readPostInfo(): PostRead? {
+        val root = findXRoot() ?: return null
+        return try {
+            extractPost(root)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun readPost(): String? = readPostInfo()?.text
+
+    /**
+     * A Reply tap means a new target post. We do not keep the tapped post's text (it could be
+     * stale); we only forget the old post and its reply. The text is read fresh when you Generate.
+     */
     private fun captureFromClick(e: AccessibilityEvent) {
         val src = e.source ?: return
         val label = (src.contentDescription?.toString().orEmpty() + " " + src.text?.toString().orEmpty() + " " +
             e.contentDescription?.toString().orEmpty() + " " + e.text.joinToString(" ")).lowercase()
         val id = src.viewIdResourceName?.lowercase().orEmpty()
         if (!(label.contains("reply") || id.contains("reply"))) return
-        var node: AccessibilityNodeInfo? = src.parent
-        var depth = 0
-        while (node != null && depth < 8) {
-            val best = longestText(node)
-            if (best != null && best.length >= 20) {
-                TweetContext.set(best)
-                return
-            }
-            node = node.parent
-            depth++
+        TweetContext.invalidate()
+        main.post {
+            composerOpen = false
+            sessionPost = null
+            overlay?.newSession()
         }
     }
 
