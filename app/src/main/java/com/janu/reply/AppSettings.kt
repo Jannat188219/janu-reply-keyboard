@@ -59,39 +59,17 @@ class AppSettings(context: Context) {
 }
 
 /**
- * Short-lived helper state for "which post am I replying to".
- * Everything here is thrown away when the reply box closes or when you move to another post,
- * so an old post (or its old reply) can never leak into a new one.
+ * Remembers the last generated reply and the post it was written for, so a reply is never reused
+ * for another post. No post text is kept from taps or screens; the post is always read fresh.
  */
 object TweetContext {
-    @Volatile private var text: String? = null
-    @Volatile private var time: Long = 0
-
-    /** Last generated reply, shared between the floating bar and the keyboard. */
     @Volatile var lastReply: String? = null
         private set
 
-    /** The post that [lastReply] was written for. */
     @Volatile var lastReplyTweet: String? = null
         private set
 
-    /** Post seen next to a tapped Reply button. Only a fallback; it is valid for a short time. */
-    fun set(value: String) {
-        text = value
-        time = System.currentTimeMillis()
-    }
-
-    fun recent(maxAgeMs: Long = 2 * 60 * 1000L): String? {
-        val t = text ?: return null
-        return if (System.currentTimeMillis() - time <= maxAgeMs) t else null
-    }
-
-    /** Forget the tapped post, but only if it was captured before [before] (so a newer tap survives). */
-    fun invalidate(before: Long = Long.MAX_VALUE) {
-        if (time <= before) {
-            text = null
-            time = 0
-        }
+    fun invalidate() {
         lastReply = null
         lastReplyTweet = null
     }
@@ -101,20 +79,9 @@ object TweetContext {
         lastReplyTweet = tweet
     }
 
-    /** The last reply, but only if it was written for this same post. */
-    fun replyFor(tweet: String): String? {
-        val r = lastReply ?: return null
-        val t = lastReplyTweet ?: return null
-        return if (same(t, tweet)) r else null
-    }
-
-    private fun norm(s: String) = s.lowercase().replace(Regex("\\s+"), " ").trim()
-
-    /** True when both texts are the same post (ignores case and spacing). */
+    /** True when both texts are the same (ignores case and spacing). */
     fun same(a: String?, b: String?): Boolean {
         if (a == null || b == null) return false
-        val x = norm(a)
-        val y = norm(b)
-        return x == y
+        return PostText.norm(a) == PostText.norm(b)
     }
 }

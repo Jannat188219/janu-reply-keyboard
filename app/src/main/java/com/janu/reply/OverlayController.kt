@@ -51,7 +51,10 @@ class OverlayController(private val service: ReplyAccessibilityService) {
     private var lastReply: String? = null
 
     /** The post [lastReply] was written for. */
-    private var lastReplyTweet: String? = null
+    private var lastReplyTweet: PostRead? = null
+
+    /** The post of the request that is running right now (null when none). */
+    private var inflightPost: PostRead? = null
 
     /** Bumped whenever a new request starts or the post changes; answers for older ids are ignored. */
     private var requestId = 0
@@ -64,6 +67,7 @@ class OverlayController(private val service: ReplyAccessibilityService) {
         dismissed = false
         lastReply = null
         lastReplyTweet = null
+        inflightPost = null
         requestId++
         busy = false
         tone = settings.lastTone
@@ -232,8 +236,8 @@ class OverlayController(private val service: ReplyAccessibilityService) {
         insertBtn.setOnClickListener {
             val reply = lastReply
             // Only reuse the old reply if it still belongs to the post on screen.
-            val current = service.readPost()
-            val stillSame = reply != null && (current == null || TweetContext.same(lastReplyTweet, current))
+            val current = service.readPostInfo()
+            val stillSame = reply != null && current != null && current.sameAs(lastReplyTweet)
             if (reply == null || !stillSame) generate() else insert(reply)
         }
         moreBtn.setOnClickListener { toggleExpanded() }
@@ -286,10 +290,13 @@ class OverlayController(private val service: ReplyAccessibilityService) {
         else setFocusable(false)
     }
 
+    /** Debug aid: shows the post as it is on screen right now (read fresh). */
     private fun previewTweet(): String {
-        val t = service.currentTweet()
-        return if (t.isBlank()) "Post: (not found yet)" else "Post: " + t
+        val t = service.readPostInfo()
+        return if (t == null) "Post: (not found yet)" else "Post" + handleTag(t) + ": " + t.text
     }
+
+    private fun handleTag(p: PostRead) = if (p.handle.isEmpty()) "" else " (" + p.handle + ")"
 
     private fun setFocusable(focusable: Boolean) {
         if (root == null) return
@@ -310,27 +317,33 @@ class OverlayController(private val service: ReplyAccessibilityService) {
     // ---------------------------------------------------------------- actions
 
     private fun generate() {
-        if (busy) return
         val s = AppSettings(ctx)
         if (s.apiKey.isBlank()) {
             setStatus("Please set your API key in the Janu Reply app first.")
             return
         }
-        val tweet = service.currentTweet()
-        if (!PostText.isUsablePost(tweet)) {
+        // Always read the post fresh, right now. Nothing from an earlier screen is reused.
+        val post = service.readPostInfo()
+        if (post == null || !PostText.isUsablePost(post.text)) {
             // Never ask the AI (and never insert anything) when we could not read the post.
             setStatus(PostText.UNREADABLE_MSG)
             if (expanded) tweetView.text = "Post: (not found yet)"
             return
         }
+        // A request for this same post is already running: wait for it. A request for another
+        // post is simply replaced by this one.
+        if (busy && post.sameAs(inflightPost)) return
+        val tweet = post.text
         val keyword = keywordEdit.text.toString().trim()
         s.lastTone = tone
         s.lastKeyword = keyword
         setFocusable(false)
-        if (expanded) tweetView.text = "Post: " + tweet
+        // Debug aid: always show exactly the text that is sent to the AI.
+        tweetView.text = "Post sent" + handleTag(post) + ": " + tweet
         val prompt = Prompts.build(tweet, tone, s.toneOfVoice, keyword)
         val myId = ++requestId
         busy = true
+        inflightPost = post
         genBtn.text = "Thinking..."
         genBtn.alpha = 0.6f
         setStatus("")
@@ -340,9 +353,9 @@ class OverlayController(private val service: ReplyAccessibilityService) {
                 main.post {
                     // The user moved to another post (or closed the box) while we waited: drop this answer.
                     if (myId != requestId) return@post
-                    val now = service.readPost()
-                    if (now != null && !TweetContext.same(now, tweet)) {
-                        setStatus("The post changed. Tap Generate again for this post.")
+                    val now = service.readPostInfo()
+                    if (now == null || !now.sameAs(post)) {
+                        setStatus("Post changed, tap Generate again.")
                         return@post
                     }
                     if (PostText.looksLikeRefusal(reply)) {
@@ -351,7 +364,7 @@ class OverlayController(private val service: ReplyAccessibilityService) {
                         return@post
                     }
                     lastReply = reply
-                    lastReplyTweet = tweet
+                    lastReplyTweet = post
                     TweetContext.rememberReply(reply, tweet)
                     replyView.text = reply
                     replyView.visibility = View.VISIBLE
@@ -363,6 +376,7 @@ class OverlayController(private val service: ReplyAccessibilityService) {
                 main.post {
                     if (myId == requestId) {
                         busy = false
+                        inflightPost = null
                         genBtn.alpha = 1f
                         genBtn.text = if (lastReply != null) "Regenerate" else "Generate"
                     }

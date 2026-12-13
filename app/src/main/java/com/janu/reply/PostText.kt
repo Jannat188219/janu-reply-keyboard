@@ -4,7 +4,33 @@ package com.janu.reply
  * Pure text rules for "is this really the post?" and "is this answer really a reply?".
  * No Android classes here, so it can be tested on a normal computer.
  */
+/** A post read from the screen: its text plus the author handle (if visible). Used as a fingerprint. */
+class PostRead(val text: String, val handle: String) {
+    /** True when both reads are the same post (same text, and same author when both are known). */
+    fun sameAs(o: PostRead?): Boolean {
+        if (o == null) return false
+        if (handle.isNotEmpty() && o.handle.isNotEmpty() && handle != o.handle) return false
+        val a = PostText.norm(text)
+        val b = PostText.norm(o.text)
+        if (a == b) return true
+        val n = minOf(a.length, b.length)
+        return n >= 20 && (a.startsWith(b) || b.startsWith(a))
+    }
+}
+
 object PostText {
+
+    private val WS = Regex("\\s+")
+    private val HANDLE_LINE = Regex("^@\\w{1,30}(\\s*[·.\\-]\\s*\\S+)?$")
+
+    fun norm(s: String): String = s.lowercase().replace(WS, " ").trim()
+
+    /** A line that is only an author handle, optionally followed by a time ("@name · 2h"). */
+    fun isHandleLine(s: String): Boolean = HANDLE_LINE.matches(s.trim())
+
+    /** "@SaifulXOS · 2h" -> "@saifulxos"; "" when there is no handle. */
+    fun handleOf(s: String): String = Regex("@\\w{1,30}").find(s)?.value?.lowercase().orEmpty()
+
 
     const val UNREADABLE_MSG = "Couldn't read the post. Scroll so the post is visible and tap Regenerate."
     const val BAD_ANSWER_MSG = "The AI didn't write a real reply for this post. Tap Regenerate."
